@@ -12,6 +12,7 @@
 #pragma once
 
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -282,6 +283,9 @@ class RobotiqGripper {
   int socket_fd_;          /* File descriptor for TCP socket */
   bool connected_;         /* Connection state flag */
   int poll_interval_;      /* Polling interval for blocking operations (ms) */
+  /* Serializes request/response pairs: the status and command threads share
+   * the socket. */
+  mutable std::mutex comms_mutex_;
 
   /*
    * Send a command string to the gripper.
