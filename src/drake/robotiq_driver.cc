@@ -135,14 +135,9 @@ class RobotiqDriverRunner {
     }
 
     {
+      // The newest command wins: moves no longer block, so it takes effect
+      // right away, e.g. a teleop "stop here" ends a move.
       std::lock_guard<std::mutex> lock(command_mutex_);
-      // If there's already a pending or in-flight command, drop the new one.
-      if (command_.has_value() || command_in_flight_.load()) {
-        drake::log()->warn(
-            "Dropping incoming command because a previous command is pending or in flight");
-        return;
-      }
-
       command_ = *command;
     }
   }
@@ -152,8 +147,11 @@ class RobotiqDriverRunner {
    */
   void handleCommandMessage() {
     while (!stop_command_thread_) {
-      // Block until a command message is available
-      lcm_.handleTimeout(0);  // Block indefinitely until message arrives
+      // Wait briefly for a command, then drain the queue so the newest wins.
+      if (lcm_.handleTimeout(10) > 0) {
+        while (lcm_.handleTimeout(0) > 0) {
+        }
+      }
 
       // Get the command to send
       robotiq::lcmt_robotiq_command cmd;
@@ -164,6 +162,14 @@ class RobotiqDriverRunner {
         }
 
         cmd = command_.value();
+        // Controllers resend the same command at their own rate.
+        if (prev_command_.has_value() &&
+            prev_command_->position == cmd.position &&
+            prev_command_->speed == cmd.speed &&
+            prev_command_->force == cmd.force) {
+          command_.reset();
+          continue;
+        }
       }
 
       // Check if command is too old
@@ -190,14 +196,10 @@ class RobotiqDriverRunner {
       int force = static_cast<int>(
           std::clamp(static_cast<double>(cmd.force), 0.0, 255.0));
 
-      // Mark a command as in-flight so new incoming commands are dropped
-      command_in_flight_.store(true);
-
-      bool move_ok = gripper_->moveToPosition(position, speed, force, true);
+      // Non-blocking: the gripper takes a new target even mid-motion.
+      bool move_ok = gripper_->moveToPosition(position, speed, force, false);
       if (!move_ok) {
         drake::log()->error("Failed to send movement command to gripper");
-        // clear in-flight flag before stopping
-        command_in_flight_.store(false);
         stop_command_thread_ = true;
         break;
       }
@@ -207,9 +209,6 @@ class RobotiqDriverRunner {
         prev_command_ = command_;
         command_.reset();
       }
-
-      // Allow new commands to be accepted now that the previous finished.
-      command_in_flight_.store(false);
     }
 
     handlers_cv_.notify_one();
@@ -307,8 +306,6 @@ class RobotiqDriverRunner {
   std::thread command_thread_;
   std::atomic<bool> stop_command_thread_{false};
 
-  // True while a command is actively being sent / waiting for completion.
-  std::atomic<bool> command_in_flight_{false};
 
   std::mutex handlers_mutex_;
   std::condition_variable handlers_cv_;
