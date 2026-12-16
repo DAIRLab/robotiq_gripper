@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -33,8 +35,6 @@ DEFINE_double(
     expire_sec, 0.1,
     "How much delay is allowed for messages to be allowed. Converted to "
     "usec, must be non-negative + finite.");
-DEFINE_int32(command_stop_limit, 5,
-             "Maximum number of messages before stopping commands.");
 DEFINE_int32(status_publish_rate, 100, "Rate to publish status messages (Hz)");
 
 class RobotiqDriverRunner {
@@ -63,7 +63,7 @@ class RobotiqDriverRunner {
     // Try to connect to the gripper
     if (!gripper_->connect()) {
       drake::log()->error("Failed to connect to gripper at {}",
-                          "gripper_ip_address");
+                          FLAGS_gripper_ip_address);
       return 1;
     }
     drake::log()->info("Successfully connected to gripper");
@@ -135,6 +135,8 @@ class RobotiqDriverRunner {
     }
 
     {
+      // The newest command wins: moves no longer block, so it takes effect
+      // right away, e.g. a teleop "stop here" ends a move.
       std::lock_guard<std::mutex> lock(command_mutex_);
       command_ = *command;
     }
@@ -145,8 +147,11 @@ class RobotiqDriverRunner {
    */
   void handleCommandMessage() {
     while (!stop_command_thread_) {
-      // Block until a command message is available
-      lcm_.handleTimeout(0);  // Block indefinitely until message arrives
+      // Wait briefly for a command, then drain the queue so the newest wins.
+      if (lcm_.handleTimeout(10) > 0) {
+        while (lcm_.handleTimeout(0) > 0) {
+        }
+      }
 
       // Get the command to send
       robotiq::lcmt_robotiq_command cmd;
@@ -157,6 +162,14 @@ class RobotiqDriverRunner {
         }
 
         cmd = command_.value();
+        // Controllers resend the same command at their own rate.
+        if (prev_command_.has_value() &&
+            prev_command_->position == cmd.position &&
+            prev_command_->speed == cmd.speed &&
+            prev_command_->force == cmd.force) {
+          command_.reset();
+          continue;
+        }
       }
 
       // Check if command is too old
@@ -167,6 +180,11 @@ class RobotiqDriverRunner {
       if (std::abs(now - cmd.utime) > expire_usec_) {
         drake::log()->warn("Gripper command packet too old [{} usec], skipping",
                            now - cmd.utime);
+        {
+          std::lock_guard<std::mutex> lock(command_mutex_);
+          // clear stale pending command so new ones may be accepted
+          command_.reset();
+        }
         continue;
       }
 
@@ -178,7 +196,8 @@ class RobotiqDriverRunner {
       int force = static_cast<int>(
           std::clamp(static_cast<double>(cmd.force), 0.0, 255.0));
 
-      if (!gripper_->moveToPosition(position, speed, force, true)) {
+      // Non-blocking: the gripper takes a new target even mid-motion.
+      if (!gripper_->moveToPosition(position, speed, force, false)) {
         drake::log()->error("Failed to send movement command to gripper");
         stop_command_thread_ = true;
         break;
@@ -223,23 +242,14 @@ class RobotiqDriverRunner {
 
           // Read status flags
           status_msg.activation_status =
-              (gripper_->getIntValue(RobotiqCommand::ACTIVATION_STATUS) != 0);
+              gripper_->getIntValue(RobotiqCommand::ACTIVATION_STATUS);
           status_msg.gripper_mode =
-              (gripper_->getIntValue(RobotiqCommand::GRIPPER_MODE) != 0);
+              gripper_->getIntValue(RobotiqCommand::GRIPPER_MODE);
           status_msg.goto_status =
-              (gripper_->getIntValue(RobotiqCommand::GOTO_STATUS) != 0);
+              gripper_->getIntValue(RobotiqCommand::GOTO_STATUS);
 
           // Publish status message
           publishStatusMessage(status_msg);
-
-          // Check for fault - if activation fails or gripper mode is invalid
-          if (!status_msg.activation_status || !status_msg.gripper_mode) {
-            drake::log()->error(
-                "Gripper fault detected: activation={}, mode={}",
-                status_msg.activation_status, status_msg.gripper_mode);
-            stop_status_thread_ = true;
-            break;
-          }
         } catch (const std::exception& e) {
           drake::log()->error("Error reading gripper status: {}", e.what());
           stop_status_thread_ = true;
